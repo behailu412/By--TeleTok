@@ -14,6 +14,7 @@ import hashlib
 import json
 from datetime import datetime
 import uuid
+import traceback
 from werkzeug.utils import secure_filename
 from sqlalchemy.orm import relationship
 from PIL import Image
@@ -68,7 +69,31 @@ engine_options = {
     'pool_pre_ping': True,
 }
 if database_url.startswith('mysql') or database_url.startswith('mariadb'):
-    engine_options['connect_args'] = {'charset': 'utf8mb4'}
+    # Aiven MySQL often uses TLS and includes `ssl-mode=REQUIRED` in the URL.
+    # PyMySQL expects `ssl=` to enable TLS; we enable TLS whenever the URL requests it.
+    connect_args = {'charset': 'utf8mb4'}
+    wants_tls = 'ssl-mode=required' in database_url.lower() or 'ssl-mode=require' in database_url.lower()
+    if wants_tls:
+        # If you have Aiven-provided CA cert files, you can set env vars to use them:
+        # AIVEN_MYSQL_SSL_CA / MYSQL_SSL_CA (path to CA cert file)
+        # AIVEN_MYSQL_SSL_CERT (path to client cert)
+        # AIVEN_MYSQL_SSL_KEY (path to client key)
+        ca = os.environ.get('AIVEN_MYSQL_SSL_CA') or os.environ.get('MYSQL_SSL_CA')
+        cert = os.environ.get('AIVEN_MYSQL_SSL_CERT')
+        key = os.environ.get('AIVEN_MYSQL_SSL_KEY')
+
+        ssl_kwargs = {}
+        # If CA is missing, we still enable TLS; many environments have default trust stores.
+        if ca:
+            ssl_kwargs['ca'] = ca
+        if cert:
+            ssl_kwargs['cert'] = cert
+        if key:
+            ssl_kwargs['key'] = key
+        # If no specific certs are provided, enable TLS using default trust store.
+        # PyMySQL accepts `ssl=True` to enable TLS with defaults.
+        connect_args['ssl'] = ssl_kwargs if ssl_kwargs else True
+    engine_options['connect_args'] = connect_args
 
 app.config['SQLALCHEMY_DATABASE_URI'] = database_url
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
@@ -153,6 +178,8 @@ def health_check():
             'timestamp': datetime.utcnow().isoformat()
         })
     except Exception as e:
+        print(f"[health_check] database connection failed: {type(e).__name__}: {e}")
+        traceback.print_exc()
         return jsonify({
             'status': 'unhealthy',
             'database': 'disconnected',
@@ -228,7 +255,8 @@ def register():
     try:
         existing_user = User.query.filter_by(phone=phone).first()
     except Exception as e:
-        print(f"Database query error (phone check): {e}")
+        print(f"[register] database query failed (phone check): {type(e).__name__}: {e}")
+        traceback.print_exc()
         return jsonify({'success': False, 'message': 'Database error occurred'})
     
     if existing_user:
@@ -238,7 +266,8 @@ def register():
     try:
         existing_username = User.query.filter_by(username=username).first()
     except Exception as e:
-        print(f"Database query error (username check): {e}")
+        print(f"[register] database query failed (username check): {type(e).__name__}: {e}")
+        traceback.print_exc()
         return jsonify({'success': False, 'message': 'Database error occurred'})
     
     if existing_username:
@@ -258,7 +287,8 @@ def register():
             db.session.commit()
         except Exception as e:
             db.session.rollback()
-            print(f"Database commit error: {e}")
+            print(f"[register] database commit failed: {type(e).__name__}: {e}")
+            traceback.print_exc()
             return jsonify({'success': False, 'message': 'Registration failed due to database error'})
         
         # Create session
@@ -844,7 +874,8 @@ with app.app_context():
         db.create_all()
         print("Database tables created successfully!")
     except Exception as e:
-        print(f"Error creating database tables: {e}")
+        print(f"[db.create_all] failed: {type(e).__name__}: {e}")
+        traceback.print_exc()
         import traceback
         traceback.print_exc()
 
@@ -853,10 +884,3 @@ if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
 
     socketio.run(app, debug=False, host='0.0.0.0', port=port)
-
-
-
-
-
-
-
